@@ -125,7 +125,6 @@ class SoundEngine {
         console.warn('No se pudo cargar el sonido', SOUND_DIR + file, err);
       }
     }));
-    console.info('Sonidos cargados:', Object.keys(this.buffers).join(', ') || 'ninguno');
   }
 
   startAmbient() {
@@ -333,6 +332,7 @@ renderer.shadowMap.enabled = true;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.55;
 renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local');
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x061021);
@@ -357,21 +357,37 @@ async function loadNightHDRI() {
       scene.backgroundIntensity = 0.9;
       scene.environmentIntensity = 0.5;
       return;
-    } catch (_) {
-      // Prueba la siguiente ruta
-    }
+    } catch (_) {}
   }
 }
 loadNightHDRI();
 
-const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.8, 500);
+const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.2, 500);
 camera.position.set(11, 16, 50);
 
-// Rig de cámara en escena para que WebXR no colapse la altura ni la orientación del visor
+// Rig de cabina para WebXR y cámara en 1.ª persona
 const vrRig = new THREE.Group();
 vrRig.position.set(0, 15.9, 12.4);
 vrRig.rotation.set(0, 0, 0);
 scene.add(vrRig);
+
+// Marco 3D sutil del visor dentro de la cabina (visible en Meta Quest 3)
+const vrCockpitFrame = new THREE.Group();
+const frameMat = new THREE.MeshBasicMaterial({
+  color: 0x00e5ff,
+  transparent: true,
+  opacity: 0.28,
+  wireframe: true
+});
+const canopyArc = new THREE.Mesh(
+  new THREE.CylinderGeometry(1.15, 1.25, 1.4, 16, 2, true, -Math.PI * 0.42, Math.PI * 0.84),
+  frameMat
+);
+canopyArc.rotation.y = Math.PI;
+canopyArc.position.set(0, -0.05, -0.2);
+vrCockpitFrame.add(canopyArc);
+vrCockpitFrame.visible = false;
+vrRig.add(vrCockpitFrame);
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
@@ -1137,9 +1153,7 @@ async function tryAutoLoadProjectModel() {
         normalizeAndApplyTextures(fbx, diffuseTex, emissionTex, 'GIPSY DANGER FBX');
         return;
       }
-    } catch (_) {
-      // Intenta con la siguiente ruta
-    }
+    } catch (_) {}
   }
 }
 
@@ -1299,7 +1313,6 @@ async function preloadOtachiModel() {
       const holder = new THREE.Group();
       holder.add(fbx);
       otachiTemplate = holder;
-      console.info('Otachi FBX cargado desde:', path);
       return;
     } catch (err) {
       console.warn('No se pudo cargar:', path, err);
@@ -1463,10 +1476,7 @@ async function loadRockTextures() {
     const list = explicit ? [explicit] : candidates;
     for (const n of list) {
       const t = await tryLoad(ROCK_TEX_DIR + n, srgb);
-      if (t) {
-        console.info('Textura de roca cargada:', ROCK_TEX_DIR + n);
-        return { tex: t, name: n };
-      }
+      if (t) return { tex: t, name: n };
     }
     return { tex: null, name: '' };
   };
@@ -1627,6 +1637,7 @@ const state = {
   wave: 1,
   kaijusDefeated: 0,
   gameOver: false,
+  gameOverAt: 0,
   punchTimer: 0,
   punchSide: 1,
   plasmaCooldown: 0,
@@ -1990,7 +2001,7 @@ function triggerPlasma() {
   state.heat = Math.min(100, state.heat + 22);
   if (state.heat >= 100) {
     state.overheated = true;
-    showBanner('¡CAÑÓN SOBRECALENTADO! PULSA [Q] PARA VENTILAR');
+    showBanner('¡CAÑÓN SOBRECALENTADO! VENTILA CALOR');
   }
   sfx.playCannon();
   state.cannonShotTimer = CANNON_BOOM_DELAY;
@@ -2146,6 +2157,7 @@ const CAMERA_LABELS = {
 };
 
 function cycleCameraMode() {
+  if (renderer.xr.isPresenting) return;
   const order = ['follow', 'cockpit', 'orbit'];
   const next = order[(order.indexOf(state.cameraMode) + 1) % order.length];
   setCameraMode(next);
@@ -2161,20 +2173,23 @@ function setCameraMode(mode) {
     controls.enabled = false;
     visor.classList.remove('hidden');
     setCockpitHeadHidden(true);
+    vrRig.add(camera);
+    const cockpitLocal = new THREE.Vector3(0, 15.9, -1.6).applyQuaternion(jaegerRoot.quaternion);
+    vrRig.position.copy(jaegerRoot.position).add(cockpitLocal);
+    vrRig.rotation.set(0, jaegerRoot.rotation.y, 0);
+    camera.position.set(0, 0, 0);
+    state.cockpitYawOffset = 0;
+    state.cockpitPitchOffset = -0.04;
+    camera.rotation.set(state.cockpitPitchOffset, 0, 0);
+    vrCockpitFrame.visible = renderer.xr.isPresenting;
+
     if (!renderer.xr.isPresenting) {
-      vrRig.add(camera);
-      const cockpitLocal = new THREE.Vector3(0, 15.9, -1.6).applyQuaternion(jaegerRoot.quaternion);
-      vrRig.position.copy(jaegerRoot.position).add(cockpitLocal);
-      vrRig.rotation.set(0, jaegerRoot.rotation.y, 0);
-      camera.position.set(0, 0, 0);
-      state.cockpitYawOffset = 0;
-      state.cockpitPitchOffset = -0.04;
-      camera.rotation.set(state.cockpitPitchOffset, 0, 0);
       try { pointerControls.lock(); } catch (_) {}
     }
     return;
   }
 
+  vrCockpitFrame.visible = false;
   if (pointerControls.isLocked) { state.lastProgrammaticUnlock = performance.now(); pointerControls.unlock(); }
   visor.classList.add('hidden');
   setCockpitHeadHidden(false);
@@ -2202,11 +2217,15 @@ function setCameraMode(mode) {
 
 function endGame(title, desc) {
   state.gameOver = true;
+  state.gameOverAt = performance.now();
   if (pointerControls.isLocked) { state.lastProgrammaticUnlock = performance.now(); pointerControls.unlock(); }
-  setCockpitHeadHidden(false);
+  if (!renderer.xr.isPresenting) setCockpitHeadHidden(false);
   document.getElementById('overlay-title').textContent = title;
   document.getElementById('overlay-desc').textContent = desc;
   document.getElementById('overlay-screen').classList.remove('hidden');
+  if (renderer.xr.isPresenting) {
+    showBanner(`${title} — PULSA GATILLO PARA REINICIAR`, 5000);
+  }
 }
 
 function resetGame() {
@@ -2258,7 +2277,7 @@ function startGame() {
 }
 
 function pauseGame() {
-  if (!state.started || state.paused || state.gameOver) return;
+  if (!state.started || state.paused || state.gameOver || renderer.xr.isPresenting) return;
   state.paused = true;
   state.pausedAt = performance.now();
   clearHeldKeys();
@@ -2315,12 +2334,6 @@ const vrBtn = VRButton.createButton(renderer);
 vrBtn.classList.add('vr-button');
 document.body.appendChild(vrBtn);
 
-// vrRig vive en la escena para que el espacio de seguimiento XR no colapse la altura
-scene.remove(vrRig);
-vrRig.position.set(0, 15.9, 12.4);
-vrRig.rotation.set(0, 0, 0);
-scene.add(vrRig);
-
 const controllerLeft = renderer.xr.getController(0);
 const controllerRight = renderer.xr.getController(1);
 vrRig.add(controllerLeft, controllerRight);
@@ -2350,56 +2363,66 @@ function syncVrRigToCockpit(headBob = 0) {
   vrRig.rotation.set(0, jaegerRoot.rotation.y, 0);
 }
 
-controllerLeft.addEventListener('selectstart', () => {
-  if (!state.started) startGame();
-  if (!state.started || state.paused || state.gameOver) return;
-  triggerPunch();
-});
+// Eventos nativos WebXR de respaldo para gatillos
+function handleXrSelect(hand) {
+  if (!state.started) {
+    startGame();
+    return;
+  }
+  if (state.gameOver) {
+    if (performance.now() - state.gameOverAt > 1500) {
+      resetGame();
+      setCameraMode('cockpit');
+    }
+    return;
+  }
+  if (state.paused) return;
+  if (hand === 'left') triggerPunch();
+  else triggerPlasma();
+}
 
-controllerRight.addEventListener('selectstart', () => {
-  if (!state.started) startGame();
-  if (!state.started || state.paused || state.gameOver) return;
-  triggerPlasma();
-});
-
-controllerLeft.addEventListener('squeezestart', () => {
-  if (!state.started || state.paused || state.gameOver) return;
-  triggerDash();
-});
-
-controllerRight.addEventListener('squeezestart', () => {
-  if (!state.started || state.paused || state.gameOver) return;
-  triggerVentHeat();
-});
+controllerLeft.addEventListener('selectstart', () => handleXrSelect('left'));
+controllerRight.addEventListener('selectstart', () => handleXrSelect('right'));
 
 renderer.xr.addEventListener('sessionstart', () => {
   sfx.init();
   sfx.startAmbient();
-  if (!state.started) {
-    startMenu.classList.add('menu-hidden');
-    hudEl.style.display = '';
+
+  startMenu.classList.add('menu-hidden');
+  pauseMenu.classList.add('menu-hidden');
+  hudEl.style.display = '';
+
+  if (!state.started || state.gameOver) {
     state.started = true;
     state.paused = false;
     resetGame();
+  } else {
+    state.paused = false;
+    if (kaijus.length === 0) spawnKaiju();
   }
-  controls.enabled = false;
-  if (pointerControls.isLocked) {
-    state.lastProgrammaticUnlock = performance.now();
-    pointerControls.unlock();
-  }
-  state.cameraMode = 'cockpit';
-  document.getElementById('btn-camera').textContent = CAMERA_LABELS.cockpit;
-  document.getElementById('cockpit-visor').classList.remove('hidden');
-  setCockpitHeadHidden(true);
+
+  // Asegura que la cámara quede emparentada al rig de la cabina en WebXR
+  setCameraMode('cockpit');
+  vrRig.add(camera);
+  camera.position.set(0, 0, 0);
+  camera.rotation.set(0, 0, 0);
+  vrCockpitFrame.visible = true;
   syncVrRigToCockpit(0);
 });
 
 renderer.xr.addEventListener('sessionend', () => {
+  vrCockpitFrame.visible = false;
   setCockpitHeadHidden(false);
   if (state.cameraMode === 'cockpit') setCameraMode('follow');
 });
 
-const vrMoveInput = { forward: 0, right: 0, turn: 0, running: false };
+const vrMoveInput = {
+  forward: 0,
+  right: 0,
+  turn: 0,
+  running: false,
+  blocking: false
+};
 const vrPrevButtons = new WeakMap();
 
 function readStickAxes(axes, dead = 0.14) {
@@ -2420,6 +2443,7 @@ function pollVrGamepads() {
   vrMoveInput.right = 0;
   vrMoveInput.turn = 0;
   vrMoveInput.running = false;
+  vrMoveInput.blocking = false;
 
   const session = renderer.xr.getSession();
   if (!session) return;
@@ -2438,31 +2462,56 @@ function pollVrGamepads() {
       vrPrevButtons.set(gp, prev);
     }
 
+    const isPressed = (idx) => !!(gp.buttons[idx]?.pressed || (gp.buttons[idx]?.value ?? 0) > 0.55);
     const justPressed = (idx) => {
-      const pressed = !!gp.buttons[idx]?.pressed;
+      const pressed = isPressed(idx);
       const was = !!prev[idx];
       prev[idx] = pressed;
       return pressed && !was;
     };
 
+    // Actualiza estados de botones para el siguiente frame
+    const b0 = justPressed(0); // Trigger
+    const b1 = justPressed(1); // Grip / Squeeze
+    const b3Pressed = isPressed(3); // Thumbstick click
+    const b4 = justPressed(4); // X (izq) / A (der)
+    const b5 = justPressed(5); // Y (izq) / B (der)
+
     if (handed === 'left') {
+      // Joystick izquierdo: mover adelante/atrás y desplazamiento lateral
       vrMoveInput.right += stick.x;
       vrMoveInput.forward += -stick.y;
-      if (gp.buttons[3]?.pressed) vrMoveInput.running = true;
-      if (justPressed(0)) triggerPunch();
-      if (justPressed(1)) triggerDash();
-      if (justPressed(4)) triggerJump();
-      if (justPressed(5)) triggerVentHeat();
+
+      // Clic joystick izquierdo: correr
+      if (b3Pressed) vrMoveInput.running = true;
+
+      // Grip izquierdo mantenido: escudo / bloquear (KeyB)
+      if (isPressed(1)) vrMoveInput.blocking = true;
+
+      // Gatillo izquierdo: puñetazo (E / Click Izq)
+      if (b0) triggerPunch();
+
+      // Botón X: propulsor / dash (X)
+      if (b4) triggerDash();
+
+      // Botón Y: saltar (Espacio)
+      if (b5) triggerJump();
     } else if (handed === 'right') {
+      // Joystick derecho: girar cámara y torso del Jaeger
       vrMoveInput.turn += -stick.x;
-      if (justPressed(0)) triggerPlasma();
-      if (justPressed(1)) triggerVentHeat();
-      if (justPressed(4)) triggerPunch();
-      if (justPressed(5)) triggerPlasma();
+
+      // Gatillo derecho: cañón de plasma (F / Click Der)
+      if (b0) triggerPlasma();
+
+      // Grip derecho o Botón B: ventilar calor (Q)
+      if (b1 || b5) triggerVentHeat();
+
+      // Botón A: puñetazo rápido alternativo
+      if (b4) triggerPunch();
     } else {
       vrMoveInput.right += stick.x;
       vrMoveInput.forward += -stick.y;
-      if (justPressed(0)) triggerPlasma();
+      if (b0) triggerPlasma();
     }
   }
 }
@@ -3067,7 +3116,7 @@ renderer.setAnimationLoop(() => {
     const dt = Math.min(clock.getDelta(), 0.05);
     const elapsed = clock.elapsedTime;
 
-    if (state.started && state.paused) {
+    if (state.started && state.paused && !renderer.xr.isPresenting) {
       renderer.render(scene, camera);
       return;
     }
@@ -3107,7 +3156,7 @@ renderer.setAnimationLoop(() => {
     }
 
     if (state.started && !state.gameOver) {
-      state.blocking = !!keys['KeyB'];
+      state.blocking = !!keys['KeyB'] || vrMoveInput.blocking;
       let moveForward = vrMoveInput.forward;
       let moveRight = vrMoveInput.right;
       if (keys['KeyW'] || keys['ArrowUp']) moveForward += 1;
@@ -3231,6 +3280,7 @@ renderer.setAnimationLoop(() => {
     updateVfx(dt);
 
     if (renderer.xr.isPresenting) {
+      if (camera.parent !== vrRig) vrRig.add(camera);
       const headBob = Math.abs(Math.sin(state.walkPhase)) * 0.24;
       syncVrRigToCockpit(headBob);
       state.shake = 0;
