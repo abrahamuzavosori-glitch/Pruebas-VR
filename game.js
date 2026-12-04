@@ -367,9 +367,10 @@ loadNightHDRI();
 const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.8, 500);
 camera.position.set(11, 16, 50);
 
-// Rig de cámara para 1.ª persona / VR (se monta en jaegerRoot en modo cabina/VR)
+// Rig de cámara en escena para que WebXR no colapse la altura ni la orientación del visor
 const vrRig = new THREE.Group();
-vrRig.position.set(0, 15.9, -1.6);
+vrRig.position.set(0, 15.9, 12.4);
+vrRig.rotation.set(0, 0, 0);
 scene.add(vrRig);
 
 const controls = new OrbitControls(camera, renderer.domElement);
@@ -1969,7 +1970,7 @@ function performPunchHit() {
   punchFlash.position.copy(hitCenter).sub(jaegerRoot.position);
   punchFlash.material.opacity = 0.9;
   spawnParticles(hitCenter, 0xffab40, 12, 18);
-  state.shake = Math.max(state.shake, 0.14);
+  if (!renderer.xr.isPresenting) state.shake = Math.max(state.shake, 0.14);
 
   jaegerRoot.position.addScaledVector(forward, 0.95);
 
@@ -2006,7 +2007,7 @@ function fireCannonShot() {
   projectiles.push({ mesh: bolt, vel: forward.multiplyScalar(82), life: 1.4, trailAcc: 0, age: 0 });
 
   muzzleFlash(startPos, dirN, 'cyan');
-  state.shake = Math.max(state.shake, 0.2);
+  if (!renderer.xr.isPresenting) state.shake = Math.max(state.shake, 0.2);
 }
 
 function triggerJump() {
@@ -2059,7 +2060,7 @@ function damageKaiju(index, amount, knockback = null) {
 
   if (k.hp <= 0) {
     sfx.playExplosion();
-    state.shake = 0.65;
+    if (!renderer.xr.isPresenting) state.shake = 0.65;
     state.score += k.spec.score;
     state.kaijusDefeated++;
     spawnParticles(k.wrapper.position.clone().add(new THREE.Vector3(0, 8, 0)), 0xff5252, 28, 26);
@@ -2084,7 +2085,9 @@ function damageJaeger(amount, kind = 'melee') {
   if (state.dashTimer > 0) return;
   const actual = state.blocking ? amount * 0.25 : amount;
   state.hp = Math.max(0, state.hp - actual);
-  state.shake = Math.max(state.shake, state.blocking ? 0.18 : 0.45);
+  if (!renderer.xr.isPresenting) {
+    state.shake = Math.max(state.shake, state.blocking ? 0.18 : 0.45);
+  }
   if (state.blocking) sfx.playBlock();
   else sfx.playKaijuHit(kind === 'spit' ? 0.7 : 1);
 
@@ -2158,10 +2161,11 @@ function setCameraMode(mode) {
     controls.enabled = false;
     visor.classList.remove('hidden');
     setCockpitHeadHidden(true);
-    jaegerRoot.add(vrRig);
-    vrRig.position.set(0, 15.9, -1.6);
     if (!renderer.xr.isPresenting) {
       vrRig.add(camera);
+      const cockpitLocal = new THREE.Vector3(0, 15.9, -1.6).applyQuaternion(jaegerRoot.quaternion);
+      vrRig.position.copy(jaegerRoot.position).add(cockpitLocal);
+      vrRig.rotation.set(0, jaegerRoot.rotation.y, 0);
       camera.position.set(0, 0, 0);
       state.cockpitYawOffset = 0;
       state.cockpitPitchOffset = -0.04;
@@ -2311,6 +2315,12 @@ const vrBtn = VRButton.createButton(renderer);
 vrBtn.classList.add('vr-button');
 document.body.appendChild(vrBtn);
 
+// vrRig vive en la escena para que el espacio de seguimiento XR no colapse la altura
+scene.remove(vrRig);
+vrRig.position.set(0, 15.9, 12.4);
+vrRig.rotation.set(0, 0, 0);
+scene.add(vrRig);
+
 const controllerLeft = renderer.xr.getController(0);
 const controllerRight = renderer.xr.getController(1);
 vrRig.add(controllerLeft, controllerRight);
@@ -2333,6 +2343,12 @@ function makeRayLine() {
 }
 controllerLeft.add(makeRayLine());
 controllerRight.add(makeRayLine());
+
+function syncVrRigToCockpit(headBob = 0) {
+  const cockpitLocal = new THREE.Vector3(0, 15.9 + headBob, -1.6).applyQuaternion(jaegerRoot.quaternion);
+  vrRig.position.copy(jaegerRoot.position).add(cockpitLocal);
+  vrRig.rotation.set(0, jaegerRoot.rotation.y, 0);
+}
 
 controllerLeft.addEventListener('selectstart', () => {
   if (!state.started) startGame();
@@ -2366,7 +2382,16 @@ renderer.xr.addEventListener('sessionstart', () => {
     state.paused = false;
     resetGame();
   }
-  setCameraMode('cockpit');
+  controls.enabled = false;
+  if (pointerControls.isLocked) {
+    state.lastProgrammaticUnlock = performance.now();
+    pointerControls.unlock();
+  }
+  state.cameraMode = 'cockpit';
+  document.getElementById('btn-camera').textContent = CAMERA_LABELS.cockpit;
+  document.getElementById('cockpit-visor').classList.remove('hidden');
+  setCockpitHeadHidden(true);
+  syncVrRigToCockpit(0);
 });
 
 renderer.xr.addEventListener('sessionend', () => {
@@ -2375,6 +2400,20 @@ renderer.xr.addEventListener('sessionend', () => {
 });
 
 const vrMoveInput = { forward: 0, right: 0, turn: 0, running: false };
+const vrPrevButtons = new WeakMap();
+
+function readStickAxes(axes, dead = 0.14) {
+  let x = axes[2] !== undefined ? axes[2] : 0;
+  let y = axes[3] !== undefined ? axes[3] : 0;
+  if (Math.abs(x) < dead && Math.abs(y) < dead && axes.length >= 2) {
+    x = axes[0] ?? 0;
+    y = axes[1] ?? 0;
+  }
+  return {
+    x: Math.abs(x) >= dead ? x : 0,
+    y: Math.abs(y) >= dead ? y : 0
+  };
+}
 
 function pollVrGamepads() {
   vrMoveInput.forward = 0;
@@ -2385,27 +2424,45 @@ function pollVrGamepads() {
   const session = renderer.xr.getSession();
   if (!session) return;
 
-  const dead = 0.14;
-  for (const src of session.inputSources) {
+  for (let i = 0; i < session.inputSources.length; i++) {
+    const src = session.inputSources[i];
     if (!src.gamepad) continue;
-    const axes = src.gamepad.axes || [];
-    let lx = axes[2] !== undefined ? axes[2] : (axes[0] ?? 0);
-    let ly = axes[3] !== undefined ? axes[3] : (axes[1] ?? 0);
-    if (Math.abs(lx) < dead) lx = 0;
-    if (Math.abs(ly) < dead) ly = 0;
 
-    if (src.handedness === 'left') {
-      vrMoveInput.right += lx;
-      vrMoveInput.forward += -ly;
-      if (src.gamepad.buttons?.[3]?.pressed) vrMoveInput.running = true;
-      if (src.gamepad.buttons?.[4]?.pressed) triggerJump();
-    } else if (src.handedness === 'right') {
-      vrMoveInput.turn += -lx;
-      if (src.gamepad.buttons?.[4]?.pressed) triggerPunch();
-      if (src.gamepad.buttons?.[5]?.pressed) triggerPlasma();
+    const gp = src.gamepad;
+    const stick = readStickAxes(gp.axes || []);
+    const handed = src.handedness || (i === 0 ? 'left' : 'right');
+
+    let prev = vrPrevButtons.get(gp);
+    if (!prev || prev.length !== gp.buttons.length) {
+      prev = gp.buttons.map(() => false);
+      vrPrevButtons.set(gp, prev);
+    }
+
+    const justPressed = (idx) => {
+      const pressed = !!gp.buttons[idx]?.pressed;
+      const was = !!prev[idx];
+      prev[idx] = pressed;
+      return pressed && !was;
+    };
+
+    if (handed === 'left') {
+      vrMoveInput.right += stick.x;
+      vrMoveInput.forward += -stick.y;
+      if (gp.buttons[3]?.pressed) vrMoveInput.running = true;
+      if (justPressed(0)) triggerPunch();
+      if (justPressed(1)) triggerDash();
+      if (justPressed(4)) triggerJump();
+      if (justPressed(5)) triggerVentHeat();
+    } else if (handed === 'right') {
+      vrMoveInput.turn += -stick.x;
+      if (justPressed(0)) triggerPlasma();
+      if (justPressed(1)) triggerVentHeat();
+      if (justPressed(4)) triggerPunch();
+      if (justPressed(5)) triggerPlasma();
     } else {
-      vrMoveInput.right += lx;
-      vrMoveInput.forward += -ly;
+      vrMoveInput.right += stick.x;
+      vrMoveInput.forward += -stick.y;
+      if (justPressed(0)) triggerPlasma();
     }
   }
 }
@@ -2577,7 +2634,7 @@ function animateJaeger(dt, moving, speedRatio) {
     const curStep = Math.floor((state.walkPhase - Math.PI / 2) / Math.PI);
     if (curStep !== prevStep) {
       sfx.playJaegerStep(state.running);
-      state.shake = Math.max(state.shake, 0.12 + 0.1 * rb);
+      if (!renderer.xr.isPresenting) state.shake = Math.max(state.shake, 0.12 + 0.1 * rb);
       state.stepSide = curStep % 2 === 0 ? 1 : -1;
       const rightV = new THREE.Vector3(1, 0, 0).applyQuaternion(jaegerRoot.quaternion);
       const foot = jaegerRoot.position.clone().addScaledVector(rightV, state.stepSide * 1.8);
@@ -2900,8 +2957,10 @@ function animateKaijus(dt) {
         if (stepIdx !== k.stepIdx) {
           k.stepIdx = stepIdx;
           sfx.playKaijuStep(new THREE.Vector3(k.wrapper.position.x, 6, k.wrapper.position.z));
-          const camDist = camera.position.distanceTo(k.wrapper.position);
-          state.shake = Math.max(state.shake, 0.12 * THREE.MathUtils.clamp(1 - camDist / 100, 0, 1));
+          if (!renderer.xr.isPresenting) {
+            const camDist = camera.position.distanceTo(k.wrapper.position);
+            state.shake = Math.max(state.shake, 0.12 * THREE.MathUtils.clamp(1 - camDist / 100, 0, 1));
+          }
           const foot = k.wrapper.position.clone();
           foot.y = WATER_Y + 0.3;
           spawnParticles(foot, 0xcdeeff, 6, 12);
@@ -3086,7 +3145,7 @@ renderer.setAnimationLoop(() => {
       if (jaegerRoot.position.y <= 0) {
         if (!state.grounded) {
           sfx.playJaegerStep(false, 1.4);
-          state.shake = Math.max(state.shake, 0.35);
+          if (!renderer.xr.isPresenting) state.shake = Math.max(state.shake, 0.35);
           const lp = jaegerRoot.position.clone();
           lp.y = WATER_Y + 0.3;
           spawnParticles(lp, 0xcdeeff, 16, 14);
@@ -3173,7 +3232,8 @@ renderer.setAnimationLoop(() => {
 
     if (renderer.xr.isPresenting) {
       const headBob = Math.abs(Math.sin(state.walkPhase)) * 0.24;
-      vrRig.position.set(0, 15.9 + headBob, -1.6);
+      syncVrRigToCockpit(headBob);
+      state.shake = 0;
     } else if (!state.started) {
       const a = Math.sin(elapsed * 0.15) * 0.8;
       camera.position.set(Math.sin(a) * 52, 20, 14 - Math.cos(a) * 52);
@@ -3182,7 +3242,9 @@ renderer.setAnimationLoop(() => {
       const headBob = Math.abs(Math.sin(state.walkPhase)) * 0.24;
       const walkPitchBob = Math.sin(state.walkPhase * 2) * 0.015;
       const headRoll = Math.sin(state.walkPhase) * 0.025;
-      vrRig.position.set(0, 15.9 + headBob, -1.6);
+      const cockpitLocal = new THREE.Vector3(0, 15.9 + headBob, -1.6).applyQuaternion(jaegerRoot.quaternion);
+      vrRig.position.copy(jaegerRoot.position).add(cockpitLocal);
+      vrRig.rotation.set(0, jaegerRoot.rotation.y, 0);
       camera.position.set(0, 0, 0);
       camera.rotation.y = state.cockpitYawOffset;
       camera.rotation.x = state.cockpitPitchOffset + walkPitchBob;
